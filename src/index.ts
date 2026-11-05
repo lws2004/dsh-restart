@@ -38,7 +38,7 @@ import path from 'node:path'
 import { performance } from 'node:perf_hooks'
 import { relaunchHelperSource } from './relaunch-helper.js'
 import { RestartCoordinator } from './restart-coordinator.js'
-import { drainNextTurnMessages, freezeNextTurnInbox, hasUserPending, needsResume } from './restart-idle.js'
+import { freezeTurnAdmission, hasUserPending, needsResume } from './restart-idle.js'
 import { superviseRestartHelper } from './restart-helper-lifecycle.js'
 
 export const name = 'dsh-restart'
@@ -139,7 +139,7 @@ const PROCESS_STARTED_AT = new Date(performance.timeOrigin).toISOString()
  *
  * 宿主把轮末事件写进 SSE 是同步的, 但客户端渲染与断线重连后的状态对账仍要时间; 进程在这段
  * 时间里被杀, 客户端会把刚结束的那一轮判成「任务已停止」。服务端没有客户端 ACK, 只能给一个
- * 足够短又足够安全的余量 —— 它不是超时: 到点直接重启, 后续轮消息已在排程时扣下并冻结入口。
+ * 足够短又足够安全的余量 —— 它不是超时: 到点直接重启, 排队消息留在 inbox 里(界面可见), 只冻结开新轮。
  */
 const RESTART_DELIVERY_SETTLE_MS = 1000
 
@@ -235,56 +235,7 @@ function clearResumeMarker(): void {
   try { fs.unlinkSync(resumeFilePath()) } catch { /* already gone */ }
 }
 
-/** 重启排程期间被拦下的用户消息: 会话 id → 待重放消息。 */
-const HELD_FILENAME = 'dsh-restart-held.json'
 
-interface HeldMessages {
-  sessions: Record<string, unknown[]>
-}
-
-function heldFilePath(): string {
-  return path.join(homeDir(), HELD_FILENAME)
-}
-
-/** 读排程期间拦下的消息; 文件缺失或损坏时视为空表。 */
-function readHeld(): HeldMessages {
-  try {
-    const parsed = JSON.parse(fs.readFileSync(heldFilePath(), 'utf8')) as { sessions?: unknown }
-    const sessions = parsed.sessions
-    if (sessions === undefined || sessions === null || typeof sessions !== 'object') return { sessions: {} }
-    return { sessions: sessions as Record<string, unknown[]> }
-  } catch {
-    return { sessions: {} }
-  }
-}
-
-/** 追加一条拦下的消息并落盘 —— 重启失败时这些消息仍能放回队列。 */
-function appendHeld(sessionId: string, message: unknown): void {
-  try {
-    const held = readHeld()
-    const list = held.sessions[sessionId] ?? []
-    list.push(message)
-    held.sessions[sessionId] = list
-    fs.writeFileSync(heldFilePath(), JSON.stringify(held, null, 2) + '\n', 'utf8')
-  } catch (error) {
-    console.error('[dsh-restart] failed to persist a held message:', error)
-  }
-}
-
-/** 取走并清除某个会话拦下的消息。 */
-function takeHeld(sessionId: string): unknown[] {
-  const held = readHeld()
-  const list = held.sessions[sessionId] ?? []
-  if (list.length === 0) return []
-  delete held.sessions[sessionId]
-  try {
-    if (Object.keys(held.sessions).length === 0) fs.unlinkSync(heldFilePath())
-    else fs.writeFileSync(heldFilePath(), JSON.stringify(held, null, 2) + '\n', 'utf8')
-  } catch (error) {
-    console.error('[dsh-restart] failed to clear held messages:', error)
-  }
-  return list
-}
 
 /**
  * After a restart, wait for the recorded session to be resumed (the client
@@ -330,30 +281,15 @@ function tryAutoContinue(ctx: Context, dynamic: () => RestartConfig): void {
   }
 
   const deliver = (agent: unknown, sessionId: string, via: string): void => {
-    // 先把重启排程期间拦下的用户消息放回队列: 拦下它们是为了不让 agent 在轮末自行续跑
-    // (那一轮必然被重启掐断), 重启完成后按原顺序重放, 再注入继续提示。
-    const held = takeHeld(sessionId)
-    for (const message of held) {
-      try {
-        ;(agent as { send: (m: unknown, t: string, w: boolean) => void }).send(message, 'next-turn', true)
-      } catch (error) {
-        console.error('[dsh-restart] failed to replay a held message:', error)
-      }
-    }
-    if (held.length > 0) {
-      // 重放了用户消息: 它本身就是唤醒源, 再注入「继续」只会让 agent 多跑一轮空转。
-      debugLog(`auto-continue: replayed ${held.length} held message(s) for ${sessionId}, skipping the continuation prompt`)
-      pending.delete(sessionId)
-      if (pending.size === 0) {
-        debugLog('auto-continue: all sessions continued')
-        finish()
-      }
-      return
-    }
-    // 队列里已经排着真实用户输入时不再注入「继续」: 用户消息本身就是唤醒源, 先注入只会让
-    // agent 跑一轮空转、把用户消息挤到下一轮(用户看到的「收到两个消息, 回送那条在后面」)。
+    // 排程期间消息留在 inbox 里(界面可见、事件已持久化), 但 send 被去掉了 wakeup,
+    // 重启后它们不会自己唤醒 —— 主动唤醒一次, 让 agent 按原顺序 claim 排队的消息。
     if (hasUserPending(agent as never)) {
-      debugLog(`auto-continue: user input already queued for ${sessionId}, skipping the continuation prompt`)
+      debugLog(`auto-continue: waking ${sessionId} to claim its queued input`)
+      try {
+        ;(agent as { wakeDriver?: () => void }).wakeDriver?.()
+      } catch (error) {
+        console.error('[dsh-restart] failed to wake queued input:', error)
+      }
       pending.delete(sessionId)
       if (pending.size === 0) {
         debugLog('auto-continue: all sessions continued')
@@ -677,6 +613,18 @@ function runningSessionIds(ctx: Context): string[] {
   )]
 }
 
+/** inbox 里还排着真实用户输入的会话(排程期间消息留在队列, 重启后需要被唤醒执行)。 */
+function sessionsWithPendingInput(ctx: Context): string[] {
+  return ctx.agents.roots()
+    .filter(agent => hasUserPending(agent as never))
+    .map(agent => String(agent.id))
+}
+
+/** 重启后要恢复的会话: 正在跑的轮次, 以及 inbox 里还排着用户输入的会话。 */
+function resumeSessionIds(ctx: Context): string[] {
+  return [...new Set([...runningSessionIds(ctx), ...sessionsWithPendingInput(ctx)])]
+}
+
 /**
  * 等「发起重启的那个会话的当前轮」结束后再重启(2026-11-04 三次修正)。
  *
@@ -687,15 +635,15 @@ function runningSessionIds(ctx: Context): string[] {
  * 触发点用 `turn/end` 而不是 `agent/turn-stopping`: 后者在最后一个 step 结束时触发, 此时
  * agent-loop 还没 append `turn/end`, 从这里起倒计时会让进程在本轮落盘与回送之前退出。
  *
- * 后续轮消息在排程时(工具 execute 的同步栈)就被扣下并冻结 inbox 入口, 而不是等 fire:
- * 宿主在发布 turn/end 的 session/event 观察者期间禁止 session.append 重入, 而 inbox.splice
- * 必须写 agent/inbox/spliced 事件, 在 fire 里清空队列必然抛错(2026-11-06 实测日志:
- * 「session append cannot reenter while another append is being published」)。队列没清掉时
- * agent-loop 在 turn/end 之后看到「inbox.hasPending」会立刻开下一轮, 那一轮被重启掐断。
+ * 排程时冻结「是否再开一轮」的准入判定(inbox.hasPending), 而不是扣走消息: 队列消息留在
+ * inbox 里, 客户端排队区照常显示, agent/inbox/spliced 事件照常持久化, 重启后按原顺序执行。
+ * 宿主只在 maintenance 收尾、kick 收尾与 turn/end 之后读 hasPending, 冻结它不影响本轮 step;
+ * 也不能在 fire 里清空 inbox —— session/event 观察者处于 session.append 发布期,
+ * inbox.splice 会撞重入保护(2026-11-06 实测: 「session append cannot reenter ...」)。
  *
  * 因此 fire 之后只留 RESTART_DELIVERY_SETTLE_MS 的送达余量, **不再等 whenIdle**: 用户
- * 口径是「只等当前轮跑完就触发」, turn/end 就是当前轮结束, 后续轮入口已冻结, 不需要也
- * 不应该再等一轮。maxWaitMs 只作兜底。
+ * 口径是「只等当前轮跑完就触发」, turn/end 就是当前轮结束, 不会再有新轮, 不需要也不应该
+ * 再等一轮。maxWaitMs 只作兜底。
  *
  * 没有发起会话(UI 触发)或它当前没在跑时直接排程 —— 没有需要等的轮次。
  *
@@ -718,65 +666,45 @@ function scheduleRestartAfterTurnEnd(ctx: Context, initiatorId: string | undefin
     inbox?: {
       readonly nextTurn: readonly unknown[]
       readonly nextStep: readonly unknown[]
+      readonly hasPending: boolean
       splice: (target: 'next-turn' | 'next-step', start: number, deleteCount: number, inserted: unknown[]) => unknown[]
     }
     send?: (message: unknown, target: unknown, wakeup: unknown) => void
   } | undefined
-  const heldSessionId = String(initiator?.id ?? initiatorId ?? '')
   const originalSend = initiator?.send
 
   /**
-   * 重启已排程: 拦下这个会话经 Agent.send 进来的新消息。
+   * 重启已排程: 新消息照常写进 inbox(排队区可见), 但去掉 wakeup。
    *
-   * send 还会 wakeDriver, 在 idle 时直接开一轮; 整条替换掉才不会留下一个必然被重启掐断的空轮。
-   * 不经过 send 的插入由 holdPendingInbox 的 inbox 闸门兜住。拦下的消息落盘, 由重启后的
-   * auto-continue 按原顺序重放。
+   * send 的 wakeDriver 在 idle 时直接开一轮; 去掉 wakeup 后消息只入库、不唤醒, 不会留下
+   * 一个必然被重启掐断的空轮。消息本身不落暂存文件, 重启后由 inbox 投影恢复。
    */
   const holdIncoming = (): void => {
     if (initiator === undefined || typeof originalSend !== 'function') return
-    initiator.send = function (this: unknown, message: unknown): void {
-      appendHeld(heldSessionId, message)
-      debugLog('restart-after-turn-end: held a message while the restart is pending')
+    initiator.send = function (this: unknown, message: unknown, target: unknown): void {
+      originalSend.call(initiator, message, (target as 'next-turn' | 'next-step') ?? 'next-turn', false)
+      debugLog('restart-after-turn-end: queued an incoming message without waking a new turn')
     }
   }
 
   /**
-   * 排程时扣下已排队等待后续轮的消息, 并冻结后续轮入口。
+   * 排程时冻结开新轮的准入判定, 消息本身留在 inbox 里。
    *
-   * 这一步必须在工具 execute 的同步栈里做: turn/end 的 session/event 监听器正处于
-   * session.append 的发布期, inbox.splice 会撞上重入保护(见本函数 JSDoc)。冻结后排程期间
-   * 任何 next-turn 插入都不写 inbox, 本轮结束时 hasPending 为 false, agent-loop 不会再开一轮。
+   * 不调用 inbox.splice: turn/end 的 session/event 监听器正处于 session.append 发布期,
+   * 会撞重入保护; 而且清空队列正是「消息从界面消失」的原因。冻结 hasPending 后, 本轮
+   * 结束时 agent-loop 不会再开一轮, 排队消息在重启后按原顺序执行。
    */
   const holdPendingInbox = (): void => {
     if (initiator?.inbox === undefined) return
-    try {
-      const held = drainNextTurnMessages(initiator.inbox)
-      for (const message of held) appendHeld(heldSessionId, message)
-      if (held.length > 0) {
-        debugLog(`restart-after-turn-end: held ${held.length} queued message(s) at schedule time`)
-      }
-    } catch (error) {
-      debugLog('restart-after-turn-end: failed to drain the next-turn inbox: ' + String(error))
-    }
-    restoreInboxGate = freezeNextTurnInbox(initiator.inbox, (message) => {
-      appendHeld(heldSessionId, message)
-      debugLog('restart-after-turn-end: held an incoming message while the restart is pending')
-    })
+    restoreInboxGate = freezeTurnAdmission(initiator.inbox)
+    debugLog('restart-after-turn-end: froze turn admission, queued input stays visible')
   }
 
-  /** 重启没发生: 先恢复投递通道, 再把拦下的消息放回队列, 不让它们滞留在暂存里。 */
-  const releaseHeld = (): void => {
+  /** 重启没发生: 恢复 send 与轮次准入; 消息一直在 inbox 里, 无需回放。 */
+  const releaseGate = (): void => {
     if (initiator !== undefined && typeof originalSend === 'function') initiator.send = originalSend
-    // 必须先解冻: 回放走 send → inbox.splice, 闸门还在会把消息又拦回暂存。
     restoreInboxGate?.()
     restoreInboxGate = undefined
-    for (const message of takeHeld(heldSessionId)) {
-      try {
-        originalSend?.call(initiator, message, 'next-turn', true)
-      } catch {
-        // 队列可能已随宿主收尾关闭; 消息已落盘, 下次启动重放。
-      }
-    }
   }
 
   const restartNow = (reason: string): void => {
@@ -788,7 +716,7 @@ function scheduleRestartAfterTurnEnd(ctx: Context, initiatorId: string | undefin
       restart(0)
     } catch (error) {
       debugLog('restart-after-turn-end: restart failed: ' + String(error))
-      releaseHeld()
+      releaseGate()
     }
   }
 
@@ -806,9 +734,7 @@ function scheduleRestartAfterTurnEnd(ctx: Context, initiatorId: string | undefin
     // 等到收尾之后再算又太晚(agent 已切回 idle, 被打断的会话会被漏掉)。名单即「fire 时仍在
     // 跑」的会话 —— 它们正是这次重启会打断、需要注入「继续」的任务。
     try {
-      // 有暂存消息的会话也要进恢复名单: auto-continue 靠它重放, 漏掉会让消息滞留。
-      const heldSessions = Object.keys(readHeld().sessions)
-      const latest = [...new Set([...runningSessionIds(ctx), ...heldSessions])]
+      const latest = resumeSessionIds(ctx)
       if (latest.length > 0) writeResumeMarker(latest)
       else clearResumeMarker()
       debugLog('restart-after-turn-end: resume marker set ' + JSON.stringify(latest))
@@ -816,7 +742,7 @@ function scheduleRestartAfterTurnEnd(ctx: Context, initiatorId: string | undefin
       debugLog('restart-after-turn-end: marker refresh failed: ' + String(error))
     }
     // 主路径: turn/end 已到 = 当前轮结束。不再等 whenIdle(它会把后续轮次也算进来),
-    // 只留一个送达余量让本轮回复写进 SSE 并渲染; 后续轮入口已冻结, 不会再有下一轮。
+    // 只留一个送达余量让本轮回复写进 SSE 并渲染; 开新轮已被冻结, 不会再有下一轮。
     const settleThenRestart = (): void => {
       if (settled) return
       settleTimer = setTimeout(() => {
@@ -1025,10 +951,10 @@ export function apply(ctx: Context, config: RestartConfig): void {
       const delayMs = Number(a.delayMs) > 0 ? Math.max(6000, Math.floor(Number(a.delayMs))) : 6000
       // 恢复「正在跑」或「inbox 还留有排队待办」的会话；完全 idle 且无待办的会话
       // 留给客户端重开时处理（它们没有未完成的工作需要续）。
-      const sessionIds = runningSessionIds(ctx)
+      const sessionIds = resumeSessionIds(ctx)
       if (sessionIds.length > 0) writeResumeMarker(sessionIds)
       // 默认路径(2026-10-30): 等当前轮结束即重启 —— 比固定延迟灵敏(短回复不必白等),
-      // 也比 whenIdle 稳(排程后新消息被暂存, 不会拖住重启, 重启后按原顺序重放)。
+      // 也比 whenIdle 稳(排程后新消息留在队列但不开新轮, 重启后按原顺序执行)。
       const waitForTurnEnd = a.waitForTurnEnd !== false
       if (waitForTurnEnd && !dynamic().legacyRestart) {
         const maxWaitMs = Number(a.maxWaitMs) > 0 ? Math.floor(Number(a.maxWaitMs)) : 300000
@@ -1058,7 +984,7 @@ export function apply(ctx: Context, config: RestartConfig): void {
     recordInput: false,
     async handler(invocation) {
       // Only resume sessions that were mid-turn (running); idle conversations stay put.
-      const sessionIds = runningSessionIds(ctx)
+      const sessionIds = resumeSessionIds(ctx)
       if (sessionIds.length > 0) writeResumeMarker(sessionIds)
       let result: unknown
       if (dynamic().legacyRestart) {

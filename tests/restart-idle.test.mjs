@@ -1,12 +1,13 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 
-import { drainNextTurnMessages, freezeNextTurnInbox, hasUserPending, needsResume } from '../lib/restart-idle.js'
+import { freezeTurnAdmission, hasUserPending, needsResume } from '../lib/restart-idle.js'
 
 function fakeInbox(state) {
   return {
-    get nextStep() { return state.nextStep },
     get nextTurn() { return state.nextTurn },
+    get nextStep() { return state.nextStep },
+    get hasPending() { return state.nextTurn.length > 0 || state.nextStep.length > 0 },
     splice(target, start, deleteCount, inserted) {
       const list = target === 'next-step' ? state.nextStep : state.nextTurn
       return list.splice(start, deleteCount, ...inserted)
@@ -20,7 +21,7 @@ test('only a session whose turn is still running is resumed', () => {
   assert.equal(needsResume(undefined), false)
 })
 
-test('queued user input suppresses the continuation prompt', () => {
+test('detects queued user input', () => {
   const userPending = { inbox: { nextTurn: [{ source: { kind: 'user' } }], nextStep: [] } }
   const pluginOnly = { inbox: { nextTurn: [], nextStep: [{ source: { kind: 'plugin:openviking-memory' } }] } }
   const empty = { inbox: { nextTurn: [], nextStep: [] } }
@@ -30,53 +31,28 @@ test('queued user input suppresses the continuation prompt', () => {
   assert.equal(hasUserPending(empty), false)
 })
 
-test('drains only the next-turn queue and leaves next-step alone', () => {
-  const state = {
-    nextStep: [{ id: 'step-1' }],
-    nextTurn: [{ id: 'turn-1' }, { id: 'turn-2' }],
-  }
+test('freezeTurnAdmission keeps queued messages visible but blocks new turns', () => {
+  const state = { nextTurn: [{ id: 'turn-1' }], nextStep: [] }
   const inbox = fakeInbox(state)
+  assert.equal(inbox.hasPending, true)
 
-  // next-step 属于仍在跑的这一轮; 只扣下等待后续轮的 next-turn, 否则会截断本轮。
-  assert.deepEqual(drainNextTurnMessages(inbox), [{ id: 'turn-1' }, { id: 'turn-2' }])
-  assert.deepEqual(state.nextStep, [{ id: 'step-1' }])
-  assert.deepEqual(state.nextTurn, [])
-})
+  const restore = freezeTurnAdmission(inbox)
+  assert.equal(inbox.hasPending, false)
+  // 消息没有被扣走: 排队区照常显示。
+  assert.deepEqual(state.nextTurn, [{ id: 'turn-1' }])
+  // 新消息仍能正常写入 inbox(界面可见、事件可持久化), 但不会触发新轮。
+  inbox.splice('next-turn', Infinity, 0, [{ id: 'turn-2' }])
+  assert.deepEqual(state.nextTurn.map(message => message.id), ['turn-1', 'turn-2'])
+  assert.equal(inbox.hasPending, false)
 
-test('drainNextTurnMessages is a no-op for an empty turn queue', () => {
-  const state = { nextStep: [{ id: 'step-1' }], nextTurn: [] }
-  assert.deepEqual(drainNextTurnMessages(fakeInbox(state)), [])
-  assert.deepEqual(state.nextStep, [{ id: 'step-1' }])
-})
-
-test('freezeNextTurnInbox holds next-turn insertions without writing them', () => {
-  const state = { nextStep: [], nextTurn: [] }
-  const inbox = fakeInbox(state)
-  const held = []
-  const restore = freezeNextTurnInbox(inbox, message => held.push(message))
-  const message = { id: 'turn-1' }
-
-  assert.deepEqual(inbox.splice('next-turn', Infinity, 0, [message]), [])
-  assert.deepEqual(held, [message])
-  assert.deepEqual(state.nextTurn, [])
   restore()
+  assert.equal(inbox.hasPending, true)
 })
 
-test('freezeNextTurnInbox passes next-step insertions and deletions through', () => {
-  const state = { nextStep: [], nextTurn: [{ id: 'turn-1' }] }
-  const inbox = fakeInbox(state)
-  const held = []
-  const restore = freezeNextTurnInbox(inbox, message => held.push(message))
-  const context = { id: 'ctx-1' }
-
-  inbox.splice('next-step', 0, 0, [context])
-  assert.deepEqual(state.nextStep, [context])
-  assert.deepEqual(inbox.splice('next-turn', 0, 1, []), [{ id: 'turn-1' }])
-  assert.deepEqual(state.nextTurn, [])
-  assert.deepEqual(held, [])
+test('freezeTurnAdmission restores an own hasPending descriptor', () => {
+  const inbox = { hasPending: true }
+  const restore = freezeTurnAdmission(inbox)
+  assert.equal(inbox.hasPending, false)
   restore()
-
-  const later = { id: 'turn-2' }
-  inbox.splice('next-turn', Infinity, 0, [later])
-  assert.deepEqual(state.nextTurn, [later])
+  assert.equal(inbox.hasPending, true)
 })
