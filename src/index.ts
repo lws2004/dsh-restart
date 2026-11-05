@@ -38,7 +38,7 @@ import path from 'node:path'
 import { performance } from 'node:perf_hooks'
 import { relaunchHelperSource } from './relaunch-helper.js'
 import { RestartCoordinator } from './restart-coordinator.js'
-import { drainQueuedMessages, hasUserPending, needsResume } from './restart-idle.js'
+import { drainNextTurnMessages, freezeNextTurnInbox, hasUserPending, needsResume } from './restart-idle.js'
 import { superviseRestartHelper } from './restart-helper-lifecycle.js'
 
 export const name = 'dsh-restart'
@@ -139,7 +139,7 @@ const PROCESS_STARTED_AT = new Date(performance.timeOrigin).toISOString()
  *
  * 宿主把轮末事件写进 SSE 是同步的, 但客户端渲染与断线重连后的状态对账仍要时间; 进程在这段
  * 时间里被杀, 客户端会把刚结束的那一轮判成「任务已停止」。服务端没有客户端 ACK, 只能给一个
- * 足够短又足够安全的余量 —— 它不是超时: 到点直接重启, 排队消息已在 fire 时扣下。
+ * 足够短又足够安全的余量 —— 它不是超时: 到点直接重启, 后续轮消息已在排程时扣下并冻结入口。
  */
 const RESTART_DELIVERY_SETTLE_MS = 1000
 
@@ -687,15 +687,15 @@ function runningSessionIds(ctx: Context): string[] {
  * 触发点用 `turn/end` 而不是 `agent/turn-stopping`: 后者在最后一个 step 结束时触发, 此时
  * agent-loop 还没 append `turn/end`, 从这里起倒计时会让进程在本轮落盘与回送之前退出。
  *
- * fire 发生在 turn/end 的同步监听器里, 此刻立即扣下 inbox 中已排队但未开跑的消息
- * (drainQueuedMessages): 否则 agent-loop 在 turn/end 之后看到「inbox.hasPending」会立刻
- * 开下一轮, 把重启推迟到那一轮结束 —— 这正是「restart_harness 已发出、用户消息又触发
- * 继续执行、重启几分钟后才落地」的根因(2026-11-05 实测: 00:30:43 发出, 00:34:43 才执行,
- * 中间被一条排队消息拖了整整一轮)。
+ * 后续轮消息在排程时(工具 execute 的同步栈)就被扣下并冻结 inbox 入口, 而不是等 fire:
+ * 宿主在发布 turn/end 的 session/event 观察者期间禁止 session.append 重入, 而 inbox.splice
+ * 必须写 agent/inbox/spliced 事件, 在 fire 里清空队列必然抛错(2026-11-06 实测日志:
+ * 「session append cannot reenter while another append is being published」)。队列没清掉时
+ * agent-loop 在 turn/end 之后看到「inbox.hasPending」会立刻开下一轮, 那一轮被重启掐断。
  *
  * 因此 fire 之后只留 RESTART_DELIVERY_SETTLE_MS 的送达余量, **不再等 whenIdle**: 用户
- * 口径是「只等当前轮跑完就触发」, turn/end 就是当前轮结束, 后续消息已被扣下并在重启后
- * 重放, 不需要也不应该再等一轮。maxWaitMs 只作兜底。
+ * 口径是「只等当前轮跑完就触发」, turn/end 就是当前轮结束, 后续轮入口已冻结, 不需要也
+ * 不应该再等一轮。maxWaitMs 只作兜底。
  *
  * 没有发起会话(UI 触发)或它当前没在跑时直接排程 —— 没有需要等的轮次。
  *
@@ -709,6 +709,7 @@ function scheduleRestartAfterTurnEnd(ctx: Context, initiatorId: string | undefin
   let dispose: (() => void) | undefined
   let timer: ReturnType<typeof setTimeout> | undefined
   let settleTimer: ReturnType<typeof setTimeout> | undefined
+  let restoreInboxGate: (() => void) | undefined
 
   const initiator = initiatorId === undefined ? undefined : ctx.agents.get(initiatorId as never) as {
     id?: unknown
@@ -725,11 +726,11 @@ function scheduleRestartAfterTurnEnd(ctx: Context, initiatorId: string | undefin
   const originalSend = initiator?.send
 
   /**
-   * 重启已排程: 拦下这个会话的新消息, 不让它们进 inbox。
+   * 重启已排程: 拦下这个会话经 Agent.send 进来的新消息。
    *
-   * 进 inbox 就会被 agent loop 在轮末自行续跑(它只看 `inbox.hasPending`), 那一轮必然
-   * 被重启从中间掐断, 会话里留下 reason=interrupted。拦下并落盘, 由重启后的 auto-continue
-   * 按原顺序重放 —— 也就是「已发出 restart_harness 之后的消息延迟到重启完成再处理」。
+   * send 还会 wakeDriver, 在 idle 时直接开一轮; 整条替换掉才不会留下一个必然被重启掐断的空轮。
+   * 不经过 send 的插入由 holdPendingInbox 的 inbox 闸门兜住。拦下的消息落盘, 由重启后的
+   * auto-continue 按原顺序重放。
    */
   const holdIncoming = (): void => {
     if (initiator === undefined || typeof originalSend !== 'function') return
@@ -740,29 +741,35 @@ function scheduleRestartAfterTurnEnd(ctx: Context, initiatorId: string | undefin
   }
 
   /**
-   * 扣下 inbox 里已排队但尚未开跑的消息。
+   * 排程时扣下已排队等待后续轮的消息, 并冻结后续轮入口。
    *
-   * holdIncoming 只能拦住 patch 之后的新 send 调用; 用户在本轮运行期间已经发进 inbox 的
-   * 消息不受影响 —— turn/end 之后 agent-loop 会立即 claim 它们开下一轮, 重启被拖到下一轮
-   * 结束。这里在 fire 的同步监听器里清空两个 pending 队列, 保证本轮结束后不会再有新轮开跑,
-   * 消息落盘等待重启后重放。
+   * 这一步必须在工具 execute 的同步栈里做: turn/end 的 session/event 监听器正处于
+   * session.append 的发布期, inbox.splice 会撞上重入保护(见本函数 JSDoc)。冻结后排程期间
+   * 任何 next-turn 插入都不写 inbox, 本轮结束时 hasPending 为 false, agent-loop 不会再开一轮。
    */
-  const holdQueuedInbox = (): void => {
+  const holdPendingInbox = (): void => {
     if (initiator?.inbox === undefined) return
     try {
-      const held = drainQueuedMessages(initiator.inbox)
+      const held = drainNextTurnMessages(initiator.inbox)
       for (const message of held) appendHeld(heldSessionId, message)
       if (held.length > 0) {
-        debugLog(`restart-after-turn-end: held ${held.length} queued message(s) while the restart is pending`)
+        debugLog(`restart-after-turn-end: held ${held.length} queued message(s) at schedule time`)
       }
     } catch (error) {
-      debugLog('restart-after-turn-end: failed to hold queued messages: ' + String(error))
+      debugLog('restart-after-turn-end: failed to drain the next-turn inbox: ' + String(error))
     }
+    restoreInboxGate = freezeNextTurnInbox(initiator.inbox, (message) => {
+      appendHeld(heldSessionId, message)
+      debugLog('restart-after-turn-end: held an incoming message while the restart is pending')
+    })
   }
 
-  /** 重启没发生: 恢复投递, 并把拦下的消息立刻放回队列, 不让它们滞留在暂存里。 */
+  /** 重启没发生: 先恢复投递通道, 再把拦下的消息放回队列, 不让它们滞留在暂存里。 */
   const releaseHeld = (): void => {
     if (initiator !== undefined && typeof originalSend === 'function') initiator.send = originalSend
+    // 必须先解冻: 回放走 send → inbox.splice, 闸门还在会把消息又拦回暂存。
+    restoreInboxGate?.()
+    restoreInboxGate = undefined
     for (const message of takeHeld(heldSessionId)) {
       try {
         originalSend?.call(initiator, message, 'next-turn', true)
@@ -795,13 +802,13 @@ function scheduleRestartAfterTurnEnd(ctx: Context, initiatorId: string | undefin
     }
     if (timer !== undefined) clearTimeout(timer)
     debugLog('restart-after-turn-end: firing (' + reason + ')')
-    // 先扣下已排队的消息, 再统计恢复名单: 清空 inbox 后宿主不会再开下一轮, 本轮结束即可重启。
-    holdQueuedInbox()
     // 恢复名单在发出 fire 的这一刻统计: 调度时的快照会过时(调度到 fire 之间可能有人开跑),
     // 等到收尾之后再算又太晚(agent 已切回 idle, 被打断的会话会被漏掉)。名单即「fire 时仍在
     // 跑」的会话 —— 它们正是这次重启会打断、需要注入「继续」的任务。
     try {
-      const latest = runningSessionIds(ctx)
+      // 有暂存消息的会话也要进恢复名单: auto-continue 靠它重放, 漏掉会让消息滞留。
+      const heldSessions = Object.keys(readHeld().sessions)
+      const latest = [...new Set([...runningSessionIds(ctx), ...heldSessions])]
       if (latest.length > 0) writeResumeMarker(latest)
       else clearResumeMarker()
       debugLog('restart-after-turn-end: resume marker set ' + JSON.stringify(latest))
@@ -809,7 +816,7 @@ function scheduleRestartAfterTurnEnd(ctx: Context, initiatorId: string | undefin
       debugLog('restart-after-turn-end: marker refresh failed: ' + String(error))
     }
     // 主路径: turn/end 已到 = 当前轮结束。不再等 whenIdle(它会把后续轮次也算进来),
-    // 只留一个送达余量让本轮回复写进 SSE 并渲染; 排队消息已在 fire 时扣下, 不会再有下一轮。
+    // 只留一个送达余量让本轮回复写进 SSE 并渲染; 后续轮入口已冻结, 不会再有下一轮。
     const settleThenRestart = (): void => {
       if (settled) return
       settleTimer = setTimeout(() => {
@@ -821,6 +828,7 @@ function scheduleRestartAfterTurnEnd(ctx: Context, initiatorId: string | undefin
     timer = setTimeout(() => restartNow('timeout'), Math.max(6000, Math.floor(maxWaitMs)))
   }
 
+  holdPendingInbox()
   holdIncoming()
   if (initiator === undefined || initiator.session === undefined || initiator.status !== 'running') {
     fire('no-active-turn')
@@ -1020,7 +1028,7 @@ export function apply(ctx: Context, config: RestartConfig): void {
       const sessionIds = runningSessionIds(ctx)
       if (sessionIds.length > 0) writeResumeMarker(sessionIds)
       // 默认路径(2026-10-30): 等当前轮结束即重启 —— 比固定延迟灵敏(短回复不必白等),
-      // 也比 whenIdle 稳(轮后新消息不会拖住重启; inbox 是持久投影, 它们在重启后照常处理)。
+      // 也比 whenIdle 稳(排程后新消息被暂存, 不会拖住重启, 重启后按原顺序重放)。
       const waitForTurnEnd = a.waitForTurnEnd !== false
       if (waitForTurnEnd && !dynamic().legacyRestart) {
         const maxWaitMs = Number(a.maxWaitMs) > 0 ? Math.floor(Number(a.maxWaitMs)) : 300000
