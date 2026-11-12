@@ -19,7 +19,7 @@ test('host startup leaves a stop marker for watchdogs detached by older releases
   const previousHome = process.env.DSH_HOME
   process.env.DSH_HOME = root
   const ctx = {
-    agents: { get() { return undefined }, roots() { return [] } },
+    agents: { get() { return undefined }, list() { return [] } },
     commands: { register() {} },
     effect(register) { register() },
     inject() {},

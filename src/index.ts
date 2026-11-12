@@ -22,7 +22,7 @@
 import type { Context } from '@deepseek-ai/cordis'
 import type {} from '@deepseek-ai/dsh-tools'
 import type {} from '@deepseek-ai/dsh-commands'
-import type {} from '@deepseek-ai/dsh-agent'
+import type { Agent } from '@deepseek-ai/dsh-agent'
 import type {} from '@deepseek-ai/dsh-shell'
 import type {} from '@deepseek-ai/dsh-sandbox-policy'
 import type { WebRoute } from '@deepseek-ai/dsh-host-webserver'
@@ -602,12 +602,27 @@ function isTrustedWebRestart(req: WebRestartRequest): boolean {
   }
 }
 
+/**
+ * 恢复名单只认「根 Agent」: 由父轮派生的子代理会随重启一起断掉, 它们没有可独立续跑的驱动,
+ * 给它们注入「继续」只会留下孤儿会话。
+ *
+ * 宿主 0.2.2-rc.2 移除了 `ctx.agents.roots()`, 只剩 `ctx.agents.list()`(全部 live Agent,
+ * 含子代理), 根判定改用持久化的会话事实: `origin === 'subagent'` 或 `delegationDepth > 0`
+ * 即子代理。判据与官方 dsh-subagent 的 delegationDepthOf 同源, 不依赖可选服务。
+ */
+function rootAgents(ctx: Context): Agent[] {
+  return ctx.agents.list().filter((agent) => {
+    const header = agent.session.header
+    return header.origin !== 'subagent' && (header.delegationDepth ?? 0) === 0
+  })
+}
+
 /** 重启后需要注入「继续」提示的会话：跑过任务、且当前轮仍在运行。 */
 function runningSessionIds(ctx: Context): string[] {
   // 正在跑 = 有轮次在跑 = 跑过任务。空白会话与已结束的会话恒为 idle, 不会被恢复,
   // 也就不会在重启后凭空多出一个未命名会话。
   return [...new Set(
-    ctx.agents.roots()
+    rootAgents(ctx)
       .filter(agent => needsResume(agent.status))
       .map(agent => String(agent.id)),
   )]
@@ -615,7 +630,7 @@ function runningSessionIds(ctx: Context): string[] {
 
 /** inbox 里还排着真实用户输入的会话(排程期间消息留在队列, 重启后需要被唤醒执行)。 */
 function sessionsWithPendingInput(ctx: Context): string[] {
-  return ctx.agents.roots()
+  return rootAgents(ctx)
     .filter(agent => hasUserPending(agent as never))
     .map(agent => String(agent.id))
 }

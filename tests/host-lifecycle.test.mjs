@@ -26,7 +26,7 @@ test('restart route is disposed with the injected Web server lifetime', () => {
     if (typeof cleanup === 'function') cleanups.push(cleanup)
   }
   const ctx = {
-    agents: { get() { return undefined }, roots() { return [] } },
+    agents: { get() { return undefined }, list() { return [] } },
     commands: { register() {} },
     effect,
     inject(dependencies, callback) {
