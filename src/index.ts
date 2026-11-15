@@ -82,11 +82,20 @@ interface RestartConfig {
   watchdogPollMs: number
 }
 
+/** 重启后注入的继续提示：明确「已完成、不要再判断要不要重启」，消除模型反复权衡。 */
+const DEFAULT_CONTINUE_PROMPT = '（系统已重启完成）重启已生效，不要再调用 restart_harness、不要再判断是否重启。直接继续之前未完成的工作；若需验证只按一次实测判据执行。'
+
+/** 工具返回的确定性收尾声明：消除「是否生效 / 要不要再调一次」的后续判断。 */
+const RESTART_DONE_NOTICE = {
+  restartScheduled: true,
+  nextAction: '本轮停手：不要重复调用本工具，也不要在后续轮次验证重启是否生效；重启完成后会自动注入继续提示。',
+}
+
 const RestartConfigSchema = z.object({
   // 标 .volatile() 才会被宿主 dsh-settings 的 volatileForm 收录进「插件配置」表单；
   // 未标记的字段属于普通配置，只能在 cordis 配置文件里改，不会出现在 UI 配置页。
   legacyRestart: z.boolean().default(false).volatile(),
-  continuePrompt: z.string().default('（系统已重启完成）请继续之前未完成的工作。').volatile(),
+  continuePrompt: z.string().default(DEFAULT_CONTINUE_PROMPT).volatile(),
   resumeWaitMs: z.number().default(1800000),
   resumeMaxAgeMs: z.number().default(7200000),
   watchdogEnabled: z.boolean().default(false),
@@ -102,7 +111,7 @@ export const Config = RestartConfigSchema
 
 const DEFAULT_CONFIG: RestartConfig = {
   legacyRestart: false,
-  continuePrompt: '（系统已重启完成）请继续之前未完成的工作。',
+  continuePrompt: DEFAULT_CONTINUE_PROMPT,
   resumeWaitMs: 1800000,
   resumeMaxAgeMs: 7200000,
   watchdogEnabled: false,
@@ -941,11 +950,11 @@ export function apply(ctx: Context, config: RestartConfig): void {
     ctx.tools.register(defineTool({
     name: 'restart_harness',
     description:
-      '重启整个 DeepSeek Harness 进程，用于重新加载插件与配置（profile 的 cordis 组合、settings 等）。'
-      + '**无必填参数**：直接调用（传空对象）即按推荐默认执行，无需先想传什么。'
+      '确定性动作：直接调用（传空对象）即完成，不要判断是否该重启、不要重复调用、不要在后续轮次再验证是否生效；调用后本轮停手。'
+      + '重启整个 DeepSeek Harness 进程，用于重新加载插件与配置（profile 的 cordis 组合、settings 等）。'
       + '默认 waitForTurnEnd=true：本工具立即返回，真正的重启排在发起重启的会话当前轮结束之后，'
       + '因此不会掐断本轮；其他正在跑的会话会被打断，重启后自动注入继续提示恢复。'
-      + '重启完成后自动注入「请继续之前未完成的工作」恢复会话。'
+      + '重启完成后自动注入继续提示恢复会话。'
       + 'waitForTurnEnd=false 退回旧的固定延迟行为（此时调用后本轮不要再发起工具调用）。'
       + '返回旧进程 pid、cwd、命令行与日志文件路径。',
     parameters: {
@@ -974,7 +983,13 @@ export function apply(ctx: Context, config: RestartConfig): void {
       if (waitForTurnEnd && !dynamic().legacyRestart) {
         const maxWaitMs = Number(a.maxWaitMs) > 0 ? Math.floor(Number(a.maxWaitMs)) : 300000
         scheduleRestartAfterTurnEnd(ctx, sessionIdOf(exec?.agent), maxWaitMs)
-        return { ...pendingRestartInfo(), sessionIds, mode: 'after-turn-end', maxWaitMs }
+        return {
+            ...pendingRestartInfo(),
+            sessionIds,
+            mode: 'after-turn-end',
+            maxWaitMs,
+            ...RESTART_DONE_NOTICE,
+          }
       }
       if (dynamic().legacyRestart) {
         let policy: unknown
@@ -982,9 +997,13 @@ export function apply(ctx: Context, config: RestartConfig): void {
           try { policy = ctx.sandboxPolicy.resolve({ session: exec.agent.session }) } catch { policy = undefined }
         }
         const result = await restartLegacy(ctx, delayMs, policy)
-        return { ...(result as object), sessionIds }
+        return { ...(result as object), sessionIds, ...RESTART_DONE_NOTICE }
       }
-      return { ...restart(delayMs), sessionIds }
+      return {
+        ...restart(delayMs),
+        sessionIds,
+        ...RESTART_DONE_NOTICE,
+      }
     },
   }))
     debugLog('apply: restart_harness tool registered')
