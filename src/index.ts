@@ -82,8 +82,8 @@ interface RestartConfig {
   watchdogPollMs: number
 }
 
-/** 重启后注入的继续提示：明确「已完成、不要再判断要不要重启」，消除模型反复权衡。 */
-const DEFAULT_CONTINUE_PROMPT = '（系统已重启完成）重启已生效，不要再调用 restart_harness、不要再判断是否重启。直接继续之前未完成的工作；若需验证只按一次实测判据执行。'
+/** 重启后注入的继续提示：明确已完成、直接继续；只禁止无新进展的原地重复重启，任务需要的再次重启不受禁。 */
+const DEFAULT_CONTINUE_PROMPT = '（系统已重启完成）重启已生效，不必再确认。直接继续之前未完成的工作；若需验证只按一次实测判据执行。不要在没有新进展时原地再次重启——任务确有需要（例如又改了宿主产物要加载）时，可以再次调用 restart_harness。'
 
 /** 工具返回的确定性收尾声明：消除「是否生效 / 要不要再调一次」的后续判断。 */
 const RESTART_DONE_NOTICE = {

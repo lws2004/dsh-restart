@@ -133,7 +133,7 @@ can trigger the same path from the UI.
 
 Other sessions still running at that moment are interrupted by the restart.
 After the new process is up, the plugin injects a continuation prompt
-(`continuePrompt`, default 「（系统已重启完成）请继续之前未完成的工作。」) into
+(`continuePrompt`, default 「（系统已重启完成）重启已生效，不必再确认。直接继续之前未完成的工作……」) into
 every session whose turn was still running, so those sessions resume the
 interrupted work instead of starting cold. Sessions that never ran a turn (a
 freshly opened blank session) and sessions that already finished are left alone.
