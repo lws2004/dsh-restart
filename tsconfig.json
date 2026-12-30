@@ -23,7 +23,16 @@
     "forceConsistentCasingInFileNames": true,
     "types": [
       "node"
-    ]
+    ],
+    "baseUrl": ".",
+    "paths": {
+      "@deepseek-ai/dsh-client-ui-slots/client": [
+        "./node_modules/@deepseek-ai/dsh-client-ui-slots/lib/types/client/index.d.ts"
+      ],
+      "@deepseek-ai/dsh-client-ui-slots": [
+        "./node_modules/@deepseek-ai/dsh-client-ui-slots/lib/types/client/index.d.ts"
+      ]
+    }
   },
   "include": [
     "src"
