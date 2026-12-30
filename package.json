@@ -65,12 +65,12 @@
   ],
   "scripts": {
     "build": "node -e \"fs.rmSync('lib',{recursive:true,force:true})\" && tsc -p tsconfig.json && tsdown",
-    "test": "pnpm run build && node --test tests/*.test.mjs",
+    "test": "bun run build && node --test tests/*.test.mjs",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "verify:live": "node scripts/verify-live.mjs",
-    "prepare": "pnpm run build",
-    "prepack": "pnpm run build",
-    "prepublishOnly": "pnpm run build"
+    "prepare": "bun run build",
+    "prepack": "bun run build",
+    "prepublishOnly": "bun run build"
   },
   "peerDependencies": {
     "@deepseek-ai/cordis": "^4.0.2",
