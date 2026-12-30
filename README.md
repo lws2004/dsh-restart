@@ -155,7 +155,7 @@ continuation prompt starts a fresh prefix.
 - **launchd 冲突已由本机补丁解决** — 上游原生路径是「派生 detached helper
   抢端口」, 在 launchd `KeepAlive` 托管的 web profile 上会与宿主争抢 3080。
   本机补丁在检测到 launchd 托管时改走 `launchctl kickstart -k`, 不再派生任何
-  替代进程, 与 `dsh-web-restart` 同源。判据是进程环境里的
+  替代进程, 与 `dsh-web restart` 同源。判据是进程环境里的
   `XPC_SERVICE_NAME`(launchd 派生的进程必带), 比「探 launchctl print 是否存在
   该 label」更准 —— 后者在进程并非由该 label 拉起时会误判。
   非 launchd 环境(手工拉起的常驻进程)仍走原生 detached helper 路径。

@@ -452,7 +452,7 @@ function pendingRestartInfo(): RestartInfo {
 /**
  * 经 launchd 重启: kickstart -k 会让 launchd 停掉当前进程并按原样拉起新的,
  * 环境由 service.sh 从钥匙串重建。插件不派生任何替代进程, 因此不会与 launchd
- * 抢端口 —— 这正是本机 web profile 需要的唯一正确路径(与 dsh-web-restart 同源)。
+ * 抢端口 —— 这正是本机 web profile 需要的唯一正确路径(与 dsh-web restart 同源)。
  */
 function launchRestartViaLaunchd(delayMs: number): RestartInfo | undefined {
   const label = launchdServiceName()
